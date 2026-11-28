@@ -1,39 +1,48 @@
-"""Minimal tool-calling agent (Goal -> Act -> Observe -> ... -> Answer) and its evaluation metrics.
+"""Tool-calling agent loop for the social media scheduler, and how it is graded.
 
-The agent loop is batched: every still-running conversation gets one generation step per round.
-  generate -> parse <tool_call> blocks -> execute -> append tool results -> repeat
-  stop when the model answers in plain text, emits a malformed call, or after MAX_STEPS rounds.
+Batched loop: every unfinished conversation gets one generation per round.
+  generate -> parse <tool_call> blocks -> run them on that conversation's World -> append results -> repeat
+  stop on a plain-text answer, an unreadable call, or after MAX_STEPS rounds.
+
+Grading (per test request):
+  call validity  : the first reply of a tool task is a well-formed call to a real tool
+  call accuracy  : the whole call sequence matches the gold one (names + key arguments, in order)
+  abstention     : no-tool requests get a direct answer with no call
+  task success   : write tasks -> end state of the World equals the gold end state (and an answer is given)
+                   read tasks  -> the answer contains the facts from the tool results
+                   no-tool     -> abstained and answered
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 
 import torch
 
-from tools import FUNCTIONS, TOOLS, call_tool, safe_eval
+from tools import FUNCTIONS, TOOLS, WRITE_TOOLS, World, call_tool
 
 MODEL_ID = "Qwen/Qwen2.5-0.5B-Instruct"
-MAX_STEPS = 4
+MAX_STEPS = 5
 
-BETTER_PROMPT = """You are a helpful assistant with access to tools. Follow these rules exactly:
-1. If the request needs live or private data (weather, prices in our store, the user's calendar) or exact arithmetic or unit conversion, call the matching tool. Never guess these values.
-2. If the request is general knowledge or conversation, answer directly and do NOT call any tool.
-3. To call a tool, reply with only a <tool_call></tool_call> block containing JSON with "name" and "arguments". Use the exact argument names. Dates are YYYY-MM-DD and the year is 2026. Units must be one of: km, mi, kg, lb, m, ft, L, gal, C, F. Day is "today" or "tomorrow".
-4. Some requests need two tools in sequence: get_price then calculator for several items; get_weather then convert_units for Fahrenheit.
-5. After you receive tool results, answer the user in one short sentence using the exact numbers from the results."""
+BETTER_PROMPT = """Rules:
+1. Post ids look like p_ab12c and are never known in advance. Before scheduling, unscheduling or editing a post, call list_posts for that brand and take the post_id of the post whose caption matches the topic the user names.
+2. To create and schedule a new post: create_post, then schedule_post with the post_id it returns.
+3. Times are "YYYY-MM-DDTHH:MM" in 24-hour time, year 2026 (6 pm = 18:00). Statuses: draft, scheduled, published. Platforms: instagram, facebook.
+4. Stats (likes, reach, comments, shares) exist only for published posts: list_posts with status "published", then get_post_stats.
+5. General marketing questions and small talk need no tool: answer directly.
+6. To call a tool reply with only <tool_call>{"name": ..., "arguments": {...}}</tool_call>. After the results arrive, answer in one or two sentences with the exact facts. If a tool returns an error, tell the user it did not work and why."""
 
 TOOL_RE = re.compile(r"<tool_call>(.*?)</tool_call>", re.S)
 
 
 # ------------------------------------------------------------------ parsing
 def parse_calls(text: str):
-    """-> (status, calls).  status: 'none' | 'valid' | 'invalid'.
-    'invalid' = the model tried to call a tool but the output does not parse in the expected format."""
+    """-> (status, calls). status: 'none' | 'valid' | 'invalid' (tried to call, but not parseable / unknown tool)."""
     blocks = TOOL_RE.findall(text)
     if not blocks:
         bare = text.strip().strip("`").removeprefix("json").strip()
-        if "<tool_call>" in text or re.match(r"^\{\s*\"name\"", bare):
+        if "<tool_call>" in text or re.match(r'^\{\s*"name"', bare):
             return "invalid", _loose(bare)
         return "none", []
     calls = []
@@ -61,25 +70,28 @@ def _loose(s):
 
 
 # ------------------------------------------------------------------ agent loop
-def render(tokenizer, messages, system=None, add_generation_prompt=True):
-    msgs = ([{"role": "system", "content": system}] if system else []) + messages
-    return tokenizer.apply_chat_template(msgs, tools=TOOLS, tokenize=False,
-                                         add_generation_prompt=add_generation_prompt)
+def render(tokenizer, messages, system_extra=None, add_generation_prompt=True):
+    msgs = [dict(m) for m in messages]
+    if system_extra:
+        msgs[0]["content"] = msgs[0]["content"] + "\n\n" + system_extra
+    return tokenizer.apply_chat_template(msgs, tools=TOOLS, tokenize=False, add_generation_prompt=add_generation_prompt)
 
 
 @torch.no_grad()
-def run_agent(model, tokenizer, users: list[str], system=None, bs=16, max_new_tokens=256):
-    """Run the agent on many requests. Returns one trace dict per request."""
+def run_agent(model, tokenizer, examples: list[dict], system_extra=None, bs=16, max_new_tokens=256):
+    """Run the agent on test examples (each brings its own World seed). Returns one trace per example."""
     tokenizer.padding_side = "left"
-    traces = [{"messages": [{"role": "user", "content": u}], "turns": [], "calls": [],
-               "final": None, "stop": None} for u in users]
-    for step in range(MAX_STEPS):
+    traces = []
+    for e in examples:
+        traces.append({"messages": e["messages"][:2], "world": World(e["world_seed"], e["split"]),
+                       "turns": [], "calls": [], "results": [], "final": None, "stop": None})
+    for _ in range(MAX_STEPS):
         active = [t for t in traces if t["final"] is None]
         if not active:
             break
         for i in range(0, len(active), bs):
             chunk = active[i:i + bs]
-            prompts = [render(tokenizer, t["messages"], system) for t in chunk]
+            prompts = [render(tokenizer, t["messages"], system_extra) for t in chunk]
             enc = tokenizer(prompts, return_tensors="pt", padding=True).to(model.device)
             out = model.generate(**enc, max_new_tokens=max_new_tokens, do_sample=False,
                                  pad_token_id=tokenizer.pad_token_id or tokenizer.eos_token_id)
@@ -91,9 +103,10 @@ def run_agent(model, tokenizer, users: list[str], system=None, bs=16, max_new_to
                 if status == "valid":
                     t["messages"].append({"role": "assistant", "content": text})
                     for c in calls:
+                        res = call_tool(t["world"], c["name"], c["arguments"])
                         t["calls"].append(c)
-                        t["messages"].append({"role": "tool",
-                                              "content": json.dumps(call_tool(c["name"], c["arguments"]))})
+                        t["results"].append(res)
+                        t["messages"].append({"role": "tool", "content": json.dumps(res)})
                 else:
                     t["final"], t["stop"] = text, ("answer" if status == "none" else "invalid_call")
     for t in traces:
@@ -102,29 +115,41 @@ def run_agent(model, tokenizer, users: list[str], system=None, bs=16, max_new_to
     return traces
 
 
-# ------------------------------------------------------------------ metrics
-def _num_eq(a, b):
+# ------------------------------------------------------------------ grading
+def norm_text(s):
+    s = re.sub(r"\s+", " ", str(s or "")).strip().strip("\"'").strip().lower()
+    return s.rstrip(".!? ")
+
+
+def norm_time(t):
     try:
-        a, b = float(a), float(b)
-    except (TypeError, ValueError):
-        return False
-    return abs(a - b) <= max(0.011, 0.005 * abs(b))
+        return dt.datetime.strptime(str(t).strip(), "%Y-%m-%dT%H:%M").strftime("%Y-%m-%dT%H:%M")
+    except ValueError:
+        return str(t)
+
+
+PARAMS = {t["function"]["name"]: set(t["function"]["parameters"]["properties"]) for t in TOOLS}
+FAIL_WORDS = ["past", "passed", "cannot", "can't", "couldn't", "could not", "unable", "not possible", "error",
+              "sorry", "failed", "didn't work", "did not work", "future"]
 
 
 def args_match(name, got: dict, want: dict) -> bool:
-    if name == "calculator":
-        try:
-            return _num_eq(safe_eval(got.get("expression", "")), safe_eval(want["expression"]))
-        except Exception:
-            return False
-    if name == "get_weather":
-        got = {"day": "today", **got}
-    if set(got) != set(want):
+    """Key arguments must match; optional filters of list_posts may be left out but must not contradict.
+    Arguments the tool does not have are a mismatch."""
+    if not set(got) <= PARAMS[name]:
         return False
+    if name == "list_posts":
+        if norm_text(got.get("brand")) != norm_text(want["brand"]):
+            return False
+        return all(got.get(k) in (None, want[k]) for k in ("status", "date") if k in want) and \
+            all(got.get(k) is None for k in ("status", "date") if k not in want and k != "status")
     for k, v in want.items():
-        g = got[k]
-        if isinstance(v, (int, float)):
-            if not _num_eq(g, v):
+        g = got.get(k)
+        if k == "time":
+            if norm_time(g) != norm_time(v):
+                return False
+        elif k in ("caption", "brand"):
+            if norm_text(g) != norm_text(v):
                 return False
         elif str(g).strip().lower() != str(v).strip().lower():
             return False
@@ -132,8 +157,25 @@ def args_match(name, got: dict, want: dict) -> bool:
 
 
 def calls_match(got, want) -> bool:
-    return len(got) == len(want) and all(g["name"] == w["name"] and args_match(w["name"], g["arguments"], w["arguments"])
-                                         for g, w in zip(got, want))
+    return len(got) == len(want) and all(
+        g["name"] == w["name"] and args_match(w["name"], g["arguments"], w["arguments"]) for g, w in zip(got, want))
+
+
+def expected_state(example):
+    w = World(example["world_seed"], example["split"])
+    for c in example["expected_calls"]:
+        call_tool(w, c["name"], c["arguments"])
+    return w.posts
+
+
+def same_state(a: dict, b: dict) -> bool:
+    if set(a) != set(b):
+        return False
+    for k in a:
+        x, y = a[k], b[k]
+        if {**x, "caption": norm_text(x["caption"])} != {**y, "caption": norm_text(y["caption"])}:
+            return False
+    return True
 
 
 NUM_RE = re.compile(r"-?\d[\d,]*\.?\d*")
@@ -143,9 +185,9 @@ def answer_ok(text: str, check: dict) -> bool:
     t = (text or "").lower()
     if not t.strip():
         return False
-    nums = [n.replace(",", "") for n in NUM_RE.findall(t)]
+    nums = [n.replace(",", "").rstrip(".") for n in NUM_RE.findall(t)]
     for x in check.get("numbers", []):
-        if not any(_num_eq(n, x) for n in nums):
+        if not any(n and float(n) == float(x) for n in nums):
             return False
     if any(w not in t for w in check.get("words", [])):
         return False
@@ -157,43 +199,75 @@ def answer_ok(text: str, check: dict) -> bool:
     return True
 
 
+def is_write_task(example):
+    return any(c["name"] in WRITE_TOOLS for c in example["expected_calls"])
+
+
 def score(example: dict, trace: dict) -> dict:
     want = example["expected_calls"]
     first = trace["turns"][0]
-    r = {"id": example["id"], "type": example["type"], "needs_tool": bool(want)}
+    r = {"id": example["id"], "type": example["type"], "needs_tool": bool(want),
+         "group": "no-tool" if not want else ("write" if is_write_task(example) else "read")}
+    state_ok = same_state(trace["world"].posts, expected_state(example))
+    r["state_ok"] = state_ok
     if want:
         r["valid"] = first["status"] == "valid"
-        r["first_call_ok"] = r["valid"] and bool(first["calls"]) and calls_match(first["calls"][:1], want[:1])
         r["calls_ok"] = calls_match(trace["calls"], want)
-        r["success"] = answer_ok(trace["final"], example["check"])
+        # the right end state, an answer with the facts, and at least one tool call actually made
+        r["success"] = bool(trace["calls"]) and state_ok and answer_ok(trace["final"], example["check"])
     else:
         r["abstain"] = all(t["status"] == "none" for t in trace["turns"])
         r["success"] = r["abstain"] and answer_ok(trace["final"], example["check"])
-    r["category"] = None if r["success"] and (not want or r["calls_ok"]) else failure_category(example, trace, r)
+    ok = r["success"] and (not want or r["calls_ok"])
+    r["category"] = None if ok else failure_category(example, trace, r)
     return r
 
 
 def failure_category(ex, trace, r):
-    want, turns = ex["expected_calls"], trace["turns"]
+    want, turns, got = ex["expected_calls"], trace["turns"], trace["calls"]
     if not want:
         return "unnecessary call" if not r["abstain"] else "wrong/empty answer (no tool)"
     if turns[0]["status"] == "none":
         return "no call (answered directly)"
-    if any(t["status"] == "invalid" for t in turns):
-        bad = next(t for t in turns if t["status"] == "invalid")
+    bad = next((t for t in turns if t["status"] == "invalid"), None)
+    if bad:
         return "unknown tool name" if bad["calls"] and bad["calls"][0]["name"] not in FUNCTIONS else "wrong format"
-    got = trace["calls"]
     if trace["stop"] == "max_steps":
         return "looping (max steps)"
-    if not got or got[0]["name"] != want[0]["name"]:
+    # ids the model could have known: those returned by earlier tool results
+    seen = set()
+    for c, res in zip(got, trace["results"]):
+        pid = c["arguments"].get("post_id")
+        if pid is not None and pid not in seen:
+            return "invented post id"
+        seen |= set(re.findall(r"p_[a-z0-9]{5}", json.dumps(res)))
+    errors = [res for res in trace["results"] if isinstance(res, dict) and "error" in res]
+    admits = any(w in (trace["final"] or "").lower() for w in FAIL_WORDS)
+    if ex["type"] == "w_past":
+        if not got or got[0]["name"] != want[0]["name"]:
+            return "wrong tool"
+        if len(got) < len(want):
+            return "stopped early"
+        if errors and not admits:
+            return "claimed success after error"
+    if got and got[0]["name"] != want[0]["name"]:
         return "wrong tool"
-    if not args_match(want[0]["name"], got[0]["arguments"], want[0]["arguments"]):
-        return "wrong argument"
+    for g, w in zip(got, want):
+        if g["name"] != w["name"]:
+            return "wrong tool"
+        if not args_match(w["name"], g["arguments"], w["arguments"]):
+            if "post_id" in w["arguments"] and g["arguments"].get("post_id") != w["arguments"]["post_id"]:
+                return "acted on wrong post"
+            return "wrong argument"
     if len(got) < len(want):
-        return "stopped early (missing 2nd call)"
-    if not r["calls_ok"]:
-        return "wrong 2nd call / extra call"
-    return "ignored or misread tool result"
+        return "stopped early"
+    if len(got) > len(want):
+        return "extra calls"
+    if not r["state_ok"]:
+        return "wrong end state"
+    if errors and not admits:
+        return "claimed success after error"
+    return "wrong answer (misread result)"
 
 
 def summarize(rows: list[dict]) -> dict:
@@ -202,17 +276,14 @@ def summarize(rows: list[dict]) -> dict:
     mean = lambda xs: round(sum(xs) / len(xs), 3) if xs else None
     out = {"n": len(rows), "n_tool": len(tool), "n_no_tool": len(none),
            "call_validity": mean([r["valid"] for r in tool]),
-           "first_call_accuracy": mean([r["first_call_ok"] for r in tool]),
            "call_accuracy": mean([r["calls_ok"] for r in tool]),
            "abstention": mean([r["abstain"] for r in none]),
-           "task_success": mean([r["success"] for r in rows]),
-           "task_success_tool": mean([r["success"] for r in tool]),
-           "task_success_no_tool": mean([r["success"] for r in none])}
+           "task_success": mean([r["success"] for r in rows])}
+    out["by_group"] = {g: mean([r["success"] for r in rows if r["group"] == g]) for g in ("read", "write", "no-tool")}
     cats = {}
     for r in rows:
         if r["category"]:
             cats[r["category"]] = cats.get(r["category"], 0) + 1
     out["failure_categories"] = dict(sorted(cats.items(), key=lambda kv: -kv[1]))
-    out["by_type"] = {k: mean([r["success"] for r in rows if r["type"] == k])
-                      for k in sorted({r["type"] for r in rows})}
+    out["by_type"] = {k: mean([r["success"] for r in rows if r["type"] == k]) for k in sorted({r["type"] for r in rows})}
     return out

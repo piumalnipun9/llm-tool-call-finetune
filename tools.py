@@ -1,140 +1,201 @@
-"""Five toy tools with made-up data, so the model must call them instead of answering from memory.
+"""Simulated social media scheduler: brands, posts and the eight tools the agent can call.
 
-Each tool returns a JSON-serialisable dict; unknown inputs return {"error": ...}.
-TOOLS holds the JSON schemas that go into the chat template.
+Every conversation runs against its own World, built from a seed. Post ids are random, so the model
+cannot guess them: it has to look a post up (list_posts) before it can act on it.
+"Now" is fixed at Tuesday 2026-12-01 09:00, so dates and "in the past" checks are deterministic.
 """
 from __future__ import annotations
 
-import ast
-import hashlib
-import math
-import operator
+import copy
+import random
+import string
 
-# ---------------------------------------------------------------- fake data
-CITIES = ["Paris", "Lisbon", "Nairobi", "Oslo", "Lima", "Hanoi", "Toronto", "Cairo", "Perth", "Quito",
-          "Dublin", "Seoul", "Accra", "Prague", "Denver", "Mumbai", "Havana", "Tbilisi", "Kandy", "Bergen",
-          "Galle", "Porto", "Zurich", "Austin"]
-CONDITIONS = ["sunny", "cloudy", "rainy", "windy", "foggy", "snowy", "stormy", "partly cloudy"]
+NOW = "2026-12-01T09:00"
+PLATFORMS = ("instagram", "facebook")
 
-CATALOG = {  # fictional products -> price in USD
-    "nimbus backpack": 54.99, "orbit headphones": 129.0, "zento desk lamp": 38.5, "kiro water bottle": 17.25,
-    "lumo smart bulb": 12.8, "trekka hiking boots": 149.95, "pico coffee grinder": 64.0, "vela yoga mat": 29.9,
-    "aero drone mini": 219.0, "quill fountain pen": 45.5, "solis power bank": 33.75, "mira wall clock": 24.0,
-    "bolt e-scooter": 499.0, "fern plant pot": 9.6, "echo bluetooth speaker": 79.99, "tundra wool scarf": 22.4,
-    "pixel sketchbook": 14.2, "rally tennis racket": 89.5, "drift skateboard": 74.0, "halo ring light": 41.3,
+# fictional businesses; the test set uses brands that never appear in training
+BRANDS_TRAIN = ["Brew Lab Cafe", "Lotus Yoga Studio", "Peak Outdoor Gear", "Bloom Florist", "Urban Bites",
+                "Pixel Repair", "Sunny Paws Grooming", "Harbor Bakery", "Nova Fitness", "Cedar Books",
+                "Spice Route Kitchen", "Wave Surf School"]
+BRANDS_TEST = ["Maple Dental", "Ember Pizza", "Lumen Photography", "Velvet Salon", "Kite Travel", "Orbit Games"]
+
+# topic key (how a user refers to the post) -> caption
+TOPICS = {
+    "holiday hours": "Our holiday opening hours are here: we close early on Dec 24 and reopen on Dec 27.",
+    "weekend sale": "This weekend only: 20% off everything in store and online.",
+    "giveaway": "Giveaway time! Like this post and tag a friend to win a $50 gift card.",
+    "new arrivals": "Fresh new arrivals just landed. Come and see what's new this week.",
+    "behind the scenes": "A quick look behind the scenes at how our team gets ready every morning.",
+    "team introduction": "Meet the team! Say hello to the people who make it all happen.",
+    "customer review": "Thank you for the kind words! This week's customer review made our day.",
+    "workshop": "Join our free workshop next Saturday. Spots are limited, so sign up early.",
+    "loyalty card": "Our new loyalty card is here: every tenth visit is on us.",
+    "gift cards": "Gift cards are now available in any amount, the easy present for everyone.",
+    "anniversary": "We are turning five! Thank you for five amazing years together.",
+    "christmas special": "Our Christmas special is back for December. Ask us about it on your next visit.",
+    "new year offer": "Start the new year right with 15% off your first booking in January.",
+    "tips": "Three quick tips from our team to get more out of every visit.",
+    "staff picks": "Staff picks of the month: the favourites our team cannot stop talking about.",
+    "survey": "Help us improve! Take our two-minute survey and tell us what you think.",
+    "new location": "Big news: we are opening a second location downtown next month.",
+    "volunteer day": "Our team spent the day volunteering at the community garden.",
 }
-
-EVENTS = {  # fictional calendar, year 2026
-    "2026-12-01": ["Dentist appointment at 09:00"],
-    "2026-12-02": ["Team stand-up at 10:00", "Lunch with Amal at 12:30"],
-    "2026-12-03": ["Project review at 14:00"],
-    "2026-12-04": [],
-    "2026-12-05": ["Yoga class at 07:30", "Movie night at 20:00"],
-    "2026-12-07": ["Budget meeting at 11:00"],
-    "2026-12-08": ["Call with supplier at 16:00"],
-    "2026-12-09": [],
-    "2026-12-10": ["Guitar lesson at 18:00"],
-    "2026-12-11": ["Board meeting at 09:30", "Flight to Colombo at 22:15"],
-    "2026-12-14": ["Car service at 08:00"],
-    "2026-12-15": ["Thesis submission deadline"],
-    "2026-12-16": ["Coffee with Nimal at 15:00"],
-    "2026-12-18": ["Office party at 19:00"],
-    "2026-12-21": ["Doctor check-up at 10:15", "Gym at 18:30"],
-    "2026-12-22": [],
-    "2026-12-24": ["Family dinner at 19:30"],
-    "2026-12-28": ["Hackathon kickoff at 09:00"],
-}
-
-UNITS = {  # (from, to) -> function
-    ("km", "mi"): lambda v: v * 0.621371, ("mi", "km"): lambda v: v / 0.621371,
-    ("kg", "lb"): lambda v: v * 2.20462, ("lb", "kg"): lambda v: v / 2.20462,
-    ("m", "ft"): lambda v: v * 3.28084, ("ft", "m"): lambda v: v / 3.28084,
-    ("L", "gal"): lambda v: v * 0.264172, ("gal", "L"): lambda v: v / 0.264172,
-    ("C", "F"): lambda v: v * 9 / 5 + 32, ("F", "C"): lambda v: (v - 32) * 5 / 9,
-}
-UNIT_NAMES = ["km", "mi", "kg", "lb", "m", "ft", "L", "gal", "C", "F"]
+METRICS = ("likes", "reach", "comments", "shares")
 
 
-def _h(*parts) -> int:
-    return int(hashlib.md5("|".join(map(str, parts)).encode()).hexdigest(), 16)
+def _iso(day: int, hour: int, minute: int = 0, month: int = 12) -> str:
+    return f"2026-{month:02d}-{day:02d}T{hour:02d}:{minute:02d}"
 
 
-# ---------------------------------------------------------------- tools
-def get_weather(city: str, day: str = "today") -> dict:
-    c = next((x for x in CITIES if x.lower() == str(city).strip().lower()), None)
-    if c is None:
-        return {"error": f"unknown city '{city}'"}
-    day = str(day).strip().lower()
-    if day not in ("today", "tomorrow"):
-        return {"error": "day must be 'today' or 'tomorrow'"}
-    h = _h(c, day)
-    return {"city": c, "day": day, "condition": CONDITIONS[h % len(CONDITIONS)], "temp_c": (h >> 8) % 36 - 3}
+class World:
+    """All brands of one split with their posts. Tools mutate it; the grader compares end states."""
+
+    def __init__(self, seed: int, split: str = "train"):
+        rng = random.Random(seed)
+        self.seed, self.split = seed, split
+        self.brands = list(BRANDS_TRAIN if split == "train" else BRANDS_TEST)
+        self._ids = random.Random(seed * 7919 + 1)
+        self.posts: dict[str, dict] = {}
+        self.best = {}
+        for b in self.brands:
+            topics = rng.sample(sorted(TOPICS), 4 + 4 + 3)
+            n_pub, n_sch, n_dr = rng.randint(2, 4), rng.randint(2, 4), rng.randint(1, 3)
+            for i, t in enumerate(topics[:n_pub + n_sch + n_dr]):
+                post = {"brand": b, "platform": rng.choice(PLATFORMS), "topic": t, "caption": TOPICS[t]}
+                if i < n_pub:
+                    post |= {"status": "published",
+                             "time": _iso(rng.randint(2, 28), rng.choice([9, 12, 17, 19]), month=11),
+                             "stats": {"reach": rng.randint(300, 9000), "likes": rng.randint(15, 900),
+                                       "comments": rng.randint(0, 120), "shares": rng.randint(0, 80)}}
+                elif i < n_pub + n_sch:
+                    post |= {"status": "scheduled",
+                             "time": _iso(rng.randint(2, 20), rng.choice([8, 10, 12, 15, 18, 20]),
+                                          rng.choice([0, 0, 30]))}
+                else:
+                    post |= {"status": "draft", "time": None}
+                self.posts[self.new_id()] = post
+            self.best[b] = {p: {"weekday": rng.choice(["Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
+                                                       "Saturday", "Sunday"]),
+                                "time": f"{rng.choice([8, 11, 12, 17, 18, 19, 20]):02d}:00"} for p in PLATFORMS}
+
+    def new_id(self) -> str:
+        return "p_" + "".join(self._ids.choices(string.ascii_lowercase + string.digits, k=5))
+
+    def snapshot(self) -> dict:
+        return copy.deepcopy(self.posts)
+
+    def brand(self, name):
+        name = str(name or "").strip().lower()
+        return next((b for b in self.brands if b.lower() == name), None)
+
+    @staticmethod
+    def public(pid, p):
+        return {"post_id": pid, "platform": p["platform"], "status": p["status"], "time": p["time"],
+                "caption": p["caption"]}
 
 
-def get_price(item: str) -> dict:
-    key = str(item).strip().lower()
-    if key not in CATALOG:
-        return {"error": f"item '{item}' not found"}
-    return {"item": key, "price_usd": CATALOG[key]}
+# ------------------------------------------------------------------ tools
+def list_brands(w: World):
+    return {"brands": w.brands}
 
 
-_OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
-        ast.Pow: operator.pow, ast.Mod: operator.mod, ast.USub: operator.neg, ast.UAdd: operator.pos}
+def list_posts(w: World, brand, status=None, date=None):
+    b = w.brand(brand)
+    if not b:
+        return {"error": f"no brand named '{brand}'. Use list_brands to see your brands."}
+    if status is not None and status not in ("draft", "scheduled", "published"):
+        return {"error": "status must be draft, scheduled or published"}
+    out = [World.public(pid, p) for pid, p in w.posts.items()
+           if p["brand"] == b and (status is None or p["status"] == status)
+           and (date is None or (p["time"] or "").startswith(str(date)))]
+    return {"brand": b, "posts": out}
 
 
-def _eval(node):
-    if isinstance(node, ast.Expression):
-        return _eval(node.body)
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-        return node.value
-    if isinstance(node, ast.BinOp) and type(node.op) in _OPS:
-        return _OPS[type(node.op)](_eval(node.left), _eval(node.right))
-    if isinstance(node, ast.UnaryOp) and type(node.op) in _OPS:
-        return _OPS[type(node.op)](_eval(node.operand))
-    if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "sqrt" and len(node.args) == 1:
-        return math.sqrt(_eval(node.args[0]))
-    raise ValueError("unsupported expression")
+def get_post_stats(w: World, post_id):
+    p = w.posts.get(post_id)
+    if not p:
+        return {"error": f"no post with id '{post_id}'"}
+    if p["status"] != "published":
+        return {"error": f"post {post_id} is {p['status']}, stats exist only for published posts"}
+    return {"post_id": post_id, **p["stats"]}
 
 
-def safe_eval(expr: str) -> float:
-    return _eval(ast.parse(str(expr).replace("^", "**").replace("×", "*"), mode="eval"))
+def get_best_time(w: World, brand, platform):
+    b = w.brand(brand)
+    if not b:
+        return {"error": f"no brand named '{brand}'"}
+    if platform not in PLATFORMS:
+        return {"error": "platform must be instagram or facebook"}
+    return {"brand": b, "platform": platform, **w.best[b][platform]}
 
 
-def calculator(expression: str) -> dict:
+def create_post(w: World, brand, platform, caption):
+    b = w.brand(brand)
+    if not b:
+        return {"error": f"no brand named '{brand}'"}
+    if platform not in PLATFORMS:
+        return {"error": "platform must be instagram or facebook"}
+    if not str(caption).strip():
+        return {"error": "caption is empty"}
+    pid = w.new_id()
+    w.posts[pid] = {"brand": b, "platform": platform, "topic": None, "caption": str(caption).strip(),
+                    "status": "draft", "time": None}
+    return {"post_id": pid, "status": "draft"}
+
+
+def _valid_time(t):
+    import datetime as dt
     try:
-        v = safe_eval(expression)
-    except Exception:
-        return {"error": f"cannot evaluate '{expression}'"}
-    return {"expression": expression, "result": round(v, 4)}
+        return dt.datetime.strptime(str(t), "%Y-%m-%dT%H:%M").strftime("%Y-%m-%dT%H:%M")
+    except ValueError:
+        return None
 
 
-def convert_units(value: float, from_unit: str, to_unit: str) -> dict:
-    try:
-        v = float(value)
-    except Exception:
-        return {"error": "value must be a number"}
-    f = UNITS.get((str(from_unit), str(to_unit)))
-    if f is None:
-        return {"error": f"cannot convert {from_unit} to {to_unit}"}
-    return {"value": v, "from_unit": from_unit, "to_unit": to_unit, "result": round(f(v), 2)}
+def schedule_post(w: World, post_id, time):
+    p = w.posts.get(post_id)
+    if not p:
+        return {"error": f"no post with id '{post_id}'"}
+    if p["status"] == "published":
+        return {"error": f"post {post_id} is already published"}
+    t = _valid_time(time)
+    if not t:
+        return {"error": "time must be YYYY-MM-DDTHH:MM"}
+    if t <= NOW:
+        return {"error": f"{t} is in the past (now is {NOW})"}
+    p["status"], p["time"] = "scheduled", t
+    return {"post_id": post_id, "status": "scheduled", "time": t}
 
 
-def get_events(date: str) -> dict:
-    d = str(date).strip()
-    if not (len(d) == 10 and d.startswith("2026-")):
-        return {"error": "date must be YYYY-MM-DD in 2026"}
-    return {"date": d, "events": EVENTS.get(d, [])}
+def unschedule_post(w: World, post_id):
+    p = w.posts.get(post_id)
+    if not p:
+        return {"error": f"no post with id '{post_id}'"}
+    if p["status"] != "scheduled":
+        return {"error": f"post {post_id} is {p['status']}, not scheduled"}
+    p["status"], p["time"] = "draft", None
+    return {"post_id": post_id, "status": "draft"}
 
 
-FUNCTIONS = {"get_weather": get_weather, "get_price": get_price, "calculator": calculator,
-             "convert_units": convert_units, "get_events": get_events}
+def update_caption(w: World, post_id, caption):
+    p = w.posts.get(post_id)
+    if not p:
+        return {"error": f"no post with id '{post_id}'"}
+    if p["status"] == "published":
+        return {"error": f"post {post_id} is already published and cannot be edited"}
+    p["caption"] = str(caption).strip()
+    return {"post_id": post_id, "caption": p["caption"]}
 
 
-def call_tool(name: str, arguments: dict) -> dict:
+FUNCTIONS = {f.__name__: f for f in (list_brands, list_posts, get_post_stats, get_best_time, create_post,
+                                     schedule_post, unschedule_post, update_caption)}
+WRITE_TOOLS = {"create_post", "schedule_post", "unschedule_post", "update_caption"}
+
+
+def call_tool(world: World, name: str, args: dict):
     if name not in FUNCTIONS:
         return {"error": f"unknown tool '{name}'"}
     try:
-        return FUNCTIONS[name](**arguments)
+        return FUNCTIONS[name](world, **args)
     except TypeError as e:
         return {"error": f"bad arguments: {e}"}
 
@@ -144,18 +205,23 @@ def _fn(name, desc, props, required):
         "type": "object", "properties": props, "required": required}}}
 
 
+_S = {"type": "string"}
 TOOLS = [
-    _fn("get_weather", "Current weather for a city (temperature in Celsius).",
-        {"city": {"type": "string", "description": "City name"},
-         "day": {"type": "string", "enum": ["today", "tomorrow"]}}, ["city"]),
-    _fn("get_price", "Price in USD of a product in our store catalog.",
-        {"item": {"type": "string", "description": "Product name"}}, ["item"]),
-    _fn("calculator", "Evaluate an arithmetic expression, e.g. '3 * (4 + 5)'.",
-        {"expression": {"type": "string"}}, ["expression"]),
-    _fn("convert_units", "Convert a value between units.",
-        {"value": {"type": "number"},
-         "from_unit": {"type": "string", "enum": UNIT_NAMES},
-         "to_unit": {"type": "string", "enum": UNIT_NAMES}}, ["value", "from_unit", "to_unit"]),
-    _fn("get_events", "The user's calendar events on a date.",
-        {"date": {"type": "string", "description": "Date as YYYY-MM-DD (year 2026)"}}, ["date"]),
+    _fn("list_brands", "List the brands (Facebook Pages) this account manages.", {}, []),
+    _fn("list_posts", "List a brand's posts with their ids, status, time and caption.",
+        {"brand": {**_S, "description": "brand name"},
+         "status": {**_S, "enum": ["draft", "scheduled", "published"], "description": "optional filter"},
+         "date": {**_S, "description": "optional filter, YYYY-MM-DD"}}, ["brand"]),
+    _fn("get_post_stats", "Reach, likes, comments and shares of a published post.",
+        {"post_id": _S}, ["post_id"]),
+    _fn("get_best_time", "Best weekday and time to post for a brand on a platform, from past results.",
+        {"brand": _S, "platform": {**_S, "enum": list(PLATFORMS)}}, ["brand", "platform"]),
+    _fn("create_post", "Create a new draft post for a brand. Returns its post_id.",
+        {"brand": _S, "platform": {**_S, "enum": list(PLATFORMS)}, "caption": _S},
+        ["brand", "platform", "caption"]),
+    _fn("schedule_post", "Schedule a draft post to publish at a time.",
+        {"post_id": _S, "time": {**_S, "description": "YYYY-MM-DDTHH:MM, 24-hour"}}, ["post_id", "time"]),
+    _fn("unschedule_post", "Cancel a scheduled post; it goes back to draft.", {"post_id": _S}, ["post_id"]),
+    _fn("update_caption", "Replace the caption of a draft or scheduled post.",
+        {"post_id": _S, "caption": _S}, ["post_id", "caption"]),
 ]

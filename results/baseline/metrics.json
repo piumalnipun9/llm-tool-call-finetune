@@ -1,32 +1,36 @@
 {
   "n": 100,
-  "n_tool": 76,
-  "n_no_tool": 24,
-  "call_validity": 0.789,
-  "first_call_accuracy": 0.382,
-  "call_accuracy": 0.316,
-  "abstention": 0.625,
-  "task_success": 0.4,
-  "task_success_tool": 0.355,
-  "task_success_no_tool": 0.542,
+  "n_tool": 84,
+  "n_no_tool": 16,
+  "call_validity": 0.905,
+  "call_accuracy": 0.19,
+  "abstention": 0.562,
+  "task_success": 0.26,
+  "by_group": {
+    "read": 0.381,
+    "write": 0.024,
+    "no-tool": 0.562
+  },
   "failure_categories": {
-    "wrong argument": 17,
-    "wrong tool": 14,
-    "no call (answered directly)": 12,
-    "unnecessary call": 9,
-    "stopped early (missing 2nd call)": 5,
-    "unknown tool name": 4,
-    "wrong/empty answer (no tool)": 2,
-    "ignored or misread tool result": 1
+    "invented post id": 25,
+    "wrong tool": 21,
+    "wrong argument": 10,
+    "unnecessary call": 7,
+    "no call (answered directly)": 6,
+    "stopped early": 4,
+    "unknown tool name": 2
   },
   "by_type": {
-    "calc": 0.75,
-    "chain_price": 0.0,
-    "chain_weather": 0.0,
-    "convert": 0.5,
-    "events": 0.5,
-    "none": 0.542,
-    "price": 0.3,
-    "weather": 0.25
+    "none": 0.562,
+    "r_best": 1.0,
+    "r_brands": 0.5,
+    "r_drafts": 0.625,
+    "r_scheduled": 0.1,
+    "r_stats": 0.0,
+    "w_caption": 0.0,
+    "w_create": 0.0,
+    "w_past": 0.25,
+    "w_schedule": 0.0,
+    "w_unschedule": 0.0
   }
 }

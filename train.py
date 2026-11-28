@@ -1,4 +1,4 @@
-"""LoRA-finetune Qwen2.5-0.5B-Instruct on tool-calling conversations; loss on assistant turns only.
+"""LoRA-finetune Qwen2.5-0.5B-Instruct on scheduling-agent conversations; loss on assistant turns only.
 
   python train.py --data data --out runs/lora_r16
 """
@@ -32,7 +32,7 @@ def assistant_spans(tok, messages):
 
 
 class SFTData(Dataset):
-    def __init__(self, path, tok, max_len=1024):
+    def __init__(self, path, tok, max_len=2048):
         self.items = []
         for line in open(path):
             ex = json.loads(line)

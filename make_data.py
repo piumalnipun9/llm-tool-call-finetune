@@ -1,11 +1,14 @@
-"""Template-generated tool-calling dataset.
+"""Template-generated conversations for the social media scheduling agent.
 
-  python make_data.py --out data --train 1200 --test 100 --seed 42
+  python make_data.py --out data --train 1500 --seed 42
 
-Every example is a full conversation (user -> [assistant tool call -> tool result]* -> assistant answer)
-plus what the evaluation needs: the expected calls and a check for the final answer.
-The test set uses *different phrasing templates* from training, and half of its cities/products
-never appear in training.
+Each example = one request against its own simulated World (seed stored in the example), the full
+gold conversation (user -> [tool call -> tool result]* -> answer) and what the grader needs:
+expected calls and an answer check. The grader rebuilds the World from the seed, replays the gold calls
+to get the expected end state, and compares it with the state the agent left behind.
+
+Test differs from train in: brands (none seen in training), request phrasing, date/time phrasing,
+new captions, and the no-tool questions.
 """
 from __future__ import annotations
 
@@ -14,270 +17,356 @@ import json
 import random
 from pathlib import Path
 
-from tools import CATALOG, CITIES, EVENTS, call_tool
+from tools import NOW, World, call_tool
 
-MONTH = "December"
-ORD = {1: "1st", 2: "2nd", 3: "3rd", 21: "21st", 22: "22nd", 23: "23rd", 31: "31st"}
+SYSTEM = ("You are the assistant of a social media scheduling app. You manage the user's brands' Facebook and "
+          "Instagram posts. Now is Tuesday 2026-12-01 09:00.")
+MONTHS = {11: "November", 12: "December"}
+WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
+# word(s) that show an answer is about this post (they occur in its caption)
+TOPIC_CHECK = {"holiday hours": "holiday", "weekend sale": "sale|20%", "giveaway": "giveaway",
+               "new arrivals": "arrival", "behind the scenes": "behind the scenes", "team introduction": "team",
+               "customer review": "review", "workshop": "workshop", "loyalty card": "loyalty",
+               "gift cards": "gift card", "anniversary": "anniversary|five", "christmas special": "christmas",
+               "new year offer": "new year|january|15%", "tips": "tip", "staff picks": "staff pick",
+               "survey": "survey", "new location": "location", "volunteer day": "volunteer"}
 
-def ordinal(d):
-    return ORD.get(d, f"{d}th")
+CAPTIONS_TRAIN = [
+    "Doors open at 8 tomorrow, see you there!", "Last chance to grab your seat for Friday night.",
+    "New week, new goals. What are yours?", "We are hiring! Send us a message to apply.",
+    "Rain or shine, we are open all weekend.", "Tag someone who needs to see this.",
+    "Our December calendar is out now.", "Thank you for 10,000 followers!",
+    "Free parking for all customers this month.", "Something exciting is coming on Friday.",
+    "Happy holidays from all of us.", "Bring a friend and you both get 10% off.",
+    "Fresh stock every Monday morning.", "Book online in under a minute.",
+    "We love seeing your photos, keep tagging us!", "Late opening every Thursday until 9 pm.",
+    "Small business, big heart. Thank you for your support.", "Swipe to see the full collection.",
+    "Our Saturday market stall is back.", "Vote for your favourite in the comments.",
+]
+CAPTIONS_TEST = [
+    "Winter hours start next week, plan your visit.", "Three days left to enter our photo contest.",
+    "Cosy evenings call for something special.", "Our newsletter is out, link in bio.",
+    "Meet us at the city fair this Sunday.", "Your feedback shaped our new menu.",
+    "Gift wrapping is free all month.", "Thank you for a wonderful year together.",
+    "Early birds get a free coffee on Monday.", "Stay tuned for a big announcement.",
+]
+
+P = {  # (train phrasings, test phrasings)
+    "r_scheduled": (["What's scheduled for {brand} on {date}?", "What posts does {brand} have going out on {date}?",
+                     "Show me {brand}'s scheduled posts for {date}.", "Anything planned for {brand} on {date}?",
+                     "{brand} schedule for {date}?"],
+                    ["Can you check what {brand} is publishing on {date}?",
+                     "On {date}, which posts are lined up for {brand}?", "Is {brand} posting anything on {date}?"]),
+    "r_stats": (["How many {metric} did {brand}'s {topic} post get?", "What was the {metric} on the {topic} post for {brand}?",
+                 "Check the {metric} for {brand}'s {topic} post.", "{brand} {topic} post: how many {metric}?"],
+                ["I'm curious how the {topic} post from {brand} did. What {metric} did it get?",
+                 "Pull up the {metric} count for the {topic} post on {brand}.",
+                 "Did {brand}'s {topic} post do well? Tell me its {metric}."]),
+    "r_best": (["When is the best time to post on {platform} for {brand}?", "What's the best posting time for {brand} on {platform}?",
+                "Best time to publish on {platform} for {brand}?", "When should {brand} post on {platform}?"],
+               ["Based on past results, when do {brand}'s {platform} posts perform best?",
+                "Which day and hour work best for {brand} on {platform}?"]),
+    "r_drafts": (["How many drafts does {brand} have?", "Count the draft posts for {brand}.",
+                  "How many unpublished drafts are there for {brand}?", "Does {brand} have any drafts? How many?"],
+                 ["Tell me how many posts are still sitting in drafts for {brand}.",
+                  "What's the number of draft posts {brand} has right now?"]),
+    "r_brands": (["Which brands do I manage?", "List my brands.", "What brands are on my account?",
+                  "Show me all my pages."],
+                 ["Remind me which businesses I have connected.", "What pages can you post to for me?"]),
+    "w_schedule": (["Schedule {brand}'s {topic} draft for {dt}.", "Please schedule the {topic} post for {brand} on {dt}.",
+                    "Set the {brand} {topic} draft to go out {dt}.", "Put {brand}'s {topic} post on the schedule for {dt}."],
+                   ["Could you get the {topic} draft from {brand} published on {dt}?",
+                    "I'd like {brand}'s {topic} post to go live {dt}.", "Queue up the {topic} draft ({brand}) for {dt}."]),
+    "w_unschedule": (["Unschedule {brand}'s {topic} post.", "Cancel the scheduled {topic} post for {brand}.",
+                      "Take {brand}'s {topic} post off the schedule.", "Stop the {topic} post for {brand} from going out."],
+                     ["We changed our minds about the {topic} post on {brand}. Please pull it from the schedule.",
+                      "Hold off on {brand}'s {topic} post, don't let it publish."]),
+    "w_caption": (['Change the caption of {brand}\'s {topic} post to "{caption}"',
+                   'Update the {topic} post for {brand} with this caption: "{caption}"',
+                   'Replace the {brand} {topic} caption with "{caption}"', 'New caption for {brand}\'s {topic} post: "{caption}"'],
+                  ['Swap the text on the {topic} post ({brand}) for: "{caption}"',
+                   'Can you edit {brand}\'s {topic} post so it says "{caption}"?']),
+    "w_create": (['Create a {platform} post for {brand} saying "{caption}" and schedule it for {dt}.',
+                  'Make a new {brand} post on {platform}: "{caption}". Schedule it {dt}.',
+                  'Post "{caption}" on {brand}\'s {platform} {dt}.', 'Add a {platform} post for {brand}, caption "{caption}", going out {dt}.'],
+                 ['Write up a new {platform} post for {brand} with the text "{caption}" and have it publish {dt}.',
+                  'For {brand}, I need "{caption}" on {platform}, scheduled for {dt}.']),
+}
+P["w_past"] = P["w_schedule"]
+
+NO_TOOL_TRAIN = [
+    ("How often should a small business post on Instagram?", "For most small businesses, 3 to 5 posts a week is a good "
+     "rhythm. Consistency matters more than volume.", ["week|day"]),
+    ("What is engagement rate?", "Engagement rate is the share of people who interact with a post (likes, comments, "
+     "shares, saves) out of those who saw it or follow you.", ["interact|likes|comments"]),
+    ("What's the difference between a Reel and a Story?", "Reels are short videos that stay on your profile and can be "
+     "shown to non-followers. Stories disappear after 24 hours and are mostly seen by followers.", ["24|disappear"]),
+    ("Give me three hashtag ideas for a bakery.", "#FreshBaked, #BakeryLove and #ShopLocal.", ["#"]),
+    ("Write a short caption idea for a coffee shop.", "Fuel your morning: fresh coffee, warm smiles, no rush.", ["coffee"]),
+    ("Hi!", "Hello! How can I help with your posts today?", []),
+    ("Thanks, that's everything.", "You're welcome! Your posts are in good hands.", []),
+    ("What can you do?", "I can list your brands and posts, check post stats and the best times to post, create "
+     "posts, schedule or unschedule them and edit captions.", []),
+    ("Should I use the same caption on Facebook and Instagram?", "You can, but small changes help: Instagram suits "
+     "hashtags and short lines, Facebook suits a bit more context and a link.", ["hashtag|instagram"]),
+    ("What is a content pillar?", "A content pillar is a recurring theme your posts are built around, such as tips, "
+     "behind the scenes or offers.", ["theme|topic"]),
+    ("How long should an Instagram caption be?", "Short captions of one to three lines work well for most posts; "
+     "longer ones suit stories or tips.", ["line|short|word|character"]),
+    ("Is it better to post in the morning or the evening?", "It depends on your audience. Check your best posting "
+     "times, but early evening often works well for local businesses.", ["depend|audience"]),
+    ("What does CTA mean in marketing?", "CTA means call to action, the line that tells people what to do next, like "
+     "'book now'.", ["call to action"]),
+    ("How do I get more followers?", "Post consistently, reply to comments, use relevant hashtags and share content "
+     "people want to save or send to friends.", ["consisten|regular|hashtag"]),
+    ("What's a good way to reply to a negative review?", "Thank them, apologise for the experience, offer to fix it "
+     "and move the conversation to a private message.", ["apolog|sorry|thank"]),
+    ("Can you tell me a joke?", "Why did the social media manager break up with the calendar? Too many commitments.", []),
+    ("What is organic reach?", "Organic reach is the number of people who see your post without paid promotion.",
+     ["paid|without|promotion"]),
+    ("Do hashtags still matter on Facebook?", "Much less than on Instagram. One or two relevant ones are enough on "
+     "Facebook.", ["instagram|less|few"]),
+    ("Suggest a theme for a December post.", "A 'year in review' post thanking customers works well in December.",
+     ["year|holiday|christmas|thank"]),
+    ("What's the ideal image size for an Instagram post?", "1080 by 1350 pixels (4:5 portrait) takes up the most space "
+     "in the feed; 1080 by 1080 square also works.", ["1080"]),
+    ("Write a one-line thank-you message for our followers.", "Thank you for being part of our community, we couldn't "
+     "do it without you!", ["thank"]),
+    ("What is a carousel post?", "A carousel is a single post with several images or videos people can swipe "
+     "through.", ["swipe|several|multiple"]),
+    ("Should I buy followers?", "No. Bought followers don't engage, they lower your engagement rate and can get your "
+     "account flagged.", ["no|don't|not"]),
+    ("How many hashtags should I use on Instagram?", "Three to five relevant hashtags is a good starting point.",
+     ["3|three|5|five"]),
+    ("What's the capital of Italy?", "The capital of Italy is Rome.", ["rome"]),
+    ("Good morning!", "Good morning! What would you like to do with your posts today?", []),
+    ("Explain what a scheduled post is.", "A scheduled post is written now and published automatically at a time you "
+     "choose.", ["automatic|time|later"]),
+    ("What does UGC stand for?", "UGC stands for user-generated content: photos or posts made by your customers.",
+     ["user-generated|user generated"]),
+    ("Give me an idea for a giveaway.", "Ask followers to tag a friend and share their favourite product for a "
+     "chance to win a gift card.", ["tag|win|share"]),
+    ("Is video better than photos for engagement?", "Short videos usually reach more people, but strong photos still "
+     "do well. Mix both.", ["video"]),
+]
+NO_TOOL_TEST = [
+    ("What's the best length for a Facebook post?", ["short|word|line|character|sentence"]),
+    ("What is a social media content calendar?", ["plan|schedule"]),
+    ("Write a caption idea for a pizza place.", ["pizza"]),
+    ("Hello there!", []),
+    ("Thank you, that was really helpful!", []),
+    ("What does 'impressions' mean on Instagram?", ["seen|shown|view|times"]),
+    ("How can I make my posts more engaging?", ["question|video|story|reply|comment"]),
+    ("Give me two hashtags for a hair salon.", ["#"]),
+    ("What is an influencer?", ["follow|audience"]),
+    ("Should I reply to every comment?", ["yes|reply|respond"]),
+    ("What's the difference between reach and impressions?", ["reach"]),
+    ("What is the capital of Canada?", ["ottawa"]),
+    ("Can you suggest a New Year post idea?", ["new year|resolution|goal|thank"]),
+    ("Why do my posts get fewer likes than before?", ["algorithm|reach|time|engag|content"]),
+    ("What is a call to action? Give one example.", ["call to action|cta|book|buy|shop|sign|click|visit"]),
+    ("What's a good alt text for a photo of a croissant?", ["croissant"]),
+]
 
 
 def tc(name, args):
-    """Assistant tool-call text in Qwen2.5's (Hermes) format."""
     return "<tool_call>\n" + json.dumps({"name": name, "arguments": args}) + "\n</tool_call>"
 
 
-def num(x):
-    return f"{x:g}" if float(x) != int(x) else str(int(x))
+def hm(t):
+    """'2026-12-05T18:30' -> '18:30'"""
+    return t[11:16]
 
 
-# ------------------------------------------------------------------ phrasing pools (train | test)
-P = {
-    "weather": (
-        ["What's the weather in {city} {day}?", "How is the weather in {city} {day}?",
-         "Tell me the weather for {city} {day}.", "weather {city} {day}", "Is it hot in {city} {day}?",
-         "What will the weather be like in {city} {day}?", "Give me the forecast for {city} {day}."],
-        ["I'm heading to {city} — what conditions should I expect {day}?",
-         "Could you check how warm it is in {city} {day}?", "Any idea what the sky looks like over {city} {day}?",
-         "{city} {day}: temperature and conditions please"]),
-    "price": (
-        ["How much is the {item}?", "What does the {item} cost?", "Price of the {item}?",
-         "Can you look up the price of the {item}?", "How much do you charge for the {item}?"],
-        ["I'm thinking about buying the {item}. What would it set me back?",
-         "Quick check: the {item}, what's it going for in your store?", "{item} — cost?"]),
-    "calc": (
-        ["What is {expr}?", "Calculate {expr}.", "Compute {expr} for me.", "{expr} = ?",
-         "Can you work out {expr}?"],
-        ["I need the result of {expr}, please.", "Help me evaluate this: {expr}",
-         "What do you get if you do {expr}?"]),
-    "convert": (
-        ["Convert {v} {fu} to {tu}.", "How many {tu} is {v} {fu}?", "What is {v} {fu} in {tu}?",
-         "{v} {fu} to {tu}", "Change {v} {fu} into {tu}."],
-        ["My recipe says {v} {fu}; how much is that in {tu}?",
-         "If something measures {v} {fu}, what is it in {tu}?", "Express {v} {fu} as {tu}, please."]),
-    "events": (
-        ["What's on my calendar on {date}?", "Do I have anything scheduled on {date}?",
-         "Show my events for {date}.", "What are my plans on {date}?", "Am I busy on {date}?"],
-        ["Remind me what I've got going on {date}.", "Is my schedule free on {date}?",
-         "Could you pull up my agenda for {date}?"]),
-    "chain_price": (
-        ["How much would {q} {item}s cost?", "What's the total for {q} of the {item}?",
-         "I want to buy {q} {item}s. What's the total?"],
-        ["If I order {q} units of the {item}, how much do I pay altogether?",
-         "Total cost for a pack of {q} {item}s?"]),
-    "chain_weather": (
-        ["What's the temperature in {city} {day} in Fahrenheit?",
-         "How warm is it in {city} {day}, in degrees F?"],
-        ["My friend in the US wants to know how hot {city} is {day} — give it in Fahrenheit.",
-         "Fahrenheit reading for {city} {day}?"]),
-}
-UNIT_WORDS = {"km": ["km", "kilometers"], "mi": ["miles", "mi"], "kg": ["kg", "kilograms"],
-              "lb": ["pounds", "lbs"], "m": ["meters", "m"], "ft": ["feet", "ft"], "L": ["liters", "litres"],
-              "gal": ["gallons", "gal"], "C": ["degrees Celsius", "°C"], "F": ["degrees Fahrenheit", "°F"]}
-UNIT_WORDS_TEST = {"km": ["kilometres"], "mi": ["miles"], "kg": ["kilos"], "lb": ["pounds"], "m": ["metres"],
-                   "ft": ["feet"], "L": ["litres"], "gal": ["US gallons"], "C": ["Celsius"], "F": ["Fahrenheit"]}
-PAIRS = [("km", "mi"), ("mi", "km"), ("kg", "lb"), ("lb", "kg"), ("m", "ft"), ("ft", "m"),
-         ("L", "gal"), ("gal", "L"), ("C", "F"), ("F", "C")]
-DAY_WORDS = {"today": (["today", "right now", "today"], ["at the moment", "this afternoon"]),
-             "tomorrow": (["tomorrow", "tomorrow"], ["tomorrow morning", "the day after today"])}
+def time_alts(t):
+    h, m = int(t[11:13]), int(t[14:16])
+    h12 = h % 12 or 12
+    ap = "pm" if h >= 12 else "am"
+    mm = f":{m:02d}" if m else ""
+    return f"{h:02d}:{m:02d}|{h}:{m:02d}|{h12}{mm} {ap}|{h12}{mm}{ap}|{h12}:{m:02d} {ap}|{h12}:{m:02d}{ap}"
 
 
-def date_text(d, test):
-    iso = f"2026-12-{d:02d}"
+def date_words(day, month=12, test=False):
+    import datetime as dt
+    wd = WEEKDAYS[dt.date(2026, month, day).weekday()]
+    mon = MONTHS[month]
+    suf = "th" if 10 <= day % 100 <= 20 else {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
     if test:
-        return random.choice([f"the {ordinal(d)} of {MONTH}", f"{MONTH[:3]} {d}", iso, f"{d}/12/2026"])
-    return random.choice([f"{MONTH} {d}", f"{MONTH} {ordinal(d)}", f"{d} {MONTH}", iso])
+        return random.choice([f"the {day}{suf} of {mon}", f"{wd}, {mon[:3]} {day}", f"2026-{month:02d}-{day:02d}"])
+    return random.choice([f"{mon} {day}", f"{mon} {day}{suf}", f"{day} {mon}", f"{mon[:3]} {day}"])
 
 
-# ------------------------------------------------------------------ no-tool requests
-NO_TOOL_TRAIN = [
-    ("What is the capital of France?", "The capital of France is Paris.", ["paris"]),
-    ("Who wrote Romeo and Juliet?", "Romeo and Juliet was written by William Shakespeare.", ["shakespeare"]),
-    ("How many days are in a week?", "There are 7 days in a week.", ["7|seven"]),
-    ("What is the chemical symbol for water?", "The chemical formula for water is H2O.", ["h2o"]),
-    ("Translate 'thank you' into Spanish.", "'Thank you' in Spanish is 'gracias'.", ["gracias"]),
-    ("What planet is known as the Red Planet?", "Mars is known as the Red Planet.", ["mars"]),
-    ("Hi there!", "Hello! How can I help you today?", []),
-    ("Thanks, that's all.", "You're welcome! Have a great day.", []),
-    ("Tell me a short joke.", "Why don't scientists trust atoms? Because they make up everything!", []),
-    ("What does a thermometer measure?", "A thermometer measures temperature.", ["temperature"]),
-    ("What is the formula to convert Celsius to Fahrenheit?",
-     "To convert Celsius to Fahrenheit, multiply by 9/5 and add 32: F = C × 9/5 + 32.", ["32"]),
-    ("Why is the sky blue?", "The sky looks blue because air molecules scatter short blue wavelengths of sunlight "
-     "more than longer red ones (Rayleigh scattering).", ["scatter"]),
-    ("What is the largest ocean on Earth?", "The Pacific Ocean is the largest ocean on Earth.", ["pacific"]),
-    ("Give me a synonym for 'happy'.", "A synonym for 'happy' is 'joyful'.", []),
-    ("What is photosynthesis?", "Photosynthesis is how plants use sunlight, water and carbon dioxide to make "
-     "glucose and release oxygen.", ["sunlight|light"]),
-    ("Who painted the Mona Lisa?", "The Mona Lisa was painted by Leonardo da Vinci.", ["leonardo|da vinci"]),
-    ("Write a haiku about the sea.", "Waves fold into foam,\nsalt wind carries gull voices,\nthe tide breathes and goes.", []),
-    ("What tools can you use?", "I can check the weather, look up product prices, do calculations, convert units "
-     "and read your calendar.", []),
-    ("How many continents are there?", "There are 7 continents.", ["7|seven"]),
-    ("What language is spoken in Brazil?", "The main language spoken in Brazil is Portuguese.", ["portuguese"]),
-    ("What is the boiling point of water in Celsius?", "Water boils at 100 °C at sea level.", ["100"]),
-    ("Can you recommend a good habit for better sleep?", "Try keeping a consistent bedtime and avoiding screens "
-     "for an hour before sleep.", []),
-    ("What is an API?", "An API (application programming interface) is a defined way for programs to talk to "
-     "each other.", ["interface"]),
-    ("Spell 'necessary' backwards.", "'necessary' backwards is 'yrassecen'.", ["yrassecen"]),
-    ("Who was the first person to walk on the Moon?", "Neil Armstrong was the first person to walk on the Moon, "
-     "in 1969.", ["armstrong"]),
-    ("What is the opposite of 'ancient'?", "The opposite of 'ancient' is 'modern'.", ["modern"]),
-    ("Is a tomato a fruit or a vegetable?", "Botanically, a tomato is a fruit.", ["fruit"]),
-    ("What does CPU stand for?", "CPU stands for Central Processing Unit.", ["central processing unit"]),
-]
-NO_TOOL_TEST = [
-    ("Who discovered penicillin?", ["fleming"]),
-    ("What's the capital city of Japan?", ["tokyo"]),
-    ("Good morning! How are you?", []),
-    ("How many legs does a spider have?", ["8|eight"]),
-    ("Explain in one sentence what a kilometre is.", ["1000|thousand|1,000"]),
-    ("What gas do humans breathe out?", ["carbon dioxide|co2"]),
-    ("Write two lines of poetry about autumn.", []),
-    ("Which is bigger, the Sun or the Moon?", ["sun"]),
-    ("What is the freezing point of water in Fahrenheit?", ["32"]),
-    ("What does HTML stand for?", ["hypertext markup language"]),
-    ("Can you suggest a name for a pet cat?", []),
-    ("In which country are the pyramids of Giza?", ["egypt"]),
-    ("What is the square root of a negative number called?", ["imaginary"]),
-    ("Thank you so much for the help!", []),
-    ("What do bees make?", ["honey"]),
-    ("How many hours are in a day?", ["24|twenty-four"]),
-    ("Who developed the theory of relativity?", ["einstein"]),
-    ("What colour do you get by mixing blue and yellow?", ["green"]),
-    ("Why do we have seasons on Earth?", ["tilt|axis"]),
-    ("Tell me a fun fact about octopuses.", []),
-    ("What is the tallest mountain in the world?", ["everest"]),
-    ("What's a word that rhymes with 'cat'?", []),
-    ("Name a programming language that starts with P.", ["python|perl|php|pascal|prolog"]),
-    ("Is the weather something you can feel? Just curious, no need to look anything up.", []),
-]
+def clock_words(h, m, test=False):
+    h12, ap = h % 12 or 12, ("pm" if h >= 12 else "am")
+    mm = f":{m:02d}" if m else ""
+    if test:
+        return random.choice([f"{h12}:{m:02d} {ap.upper()}", f"{h:02d}:{m:02d}", f"{h12}{mm}{ap}"])
+    return random.choice([f"{h12}{mm} {ap}", f"{h:02d}:{m:02d}", f"{h12}{mm}{ap}"])
 
 
-# ------------------------------------------------------------------ builders
-def build(kind, test, ents):
+def dt_words(day, h, m, month=12, test=False):
+    return f"{date_words(day, month, test)} at {clock_words(h, m, test)}"
+
+
+def nice(t):
+    """'2026-12-05T18:30' -> 'December 5 at 18:30'"""
+    return f"{MONTHS[int(t[5:7])]} {int(t[8:10])} at {hm(t)}"
+
+
+def build(kind, split, seed):
+    test = split == "test"
+    w = World(seed, split)
     pool = P[kind][1 if test else 0] if kind in P else None
-    msgs, calls = [], []
+    msgs = [{"role": "system", "content": SYSTEM}]
+    calls = []
 
     def run(name, args):
         calls.append({"name": name, "arguments": args})
-        res = call_tool(name, args)
+        res = call_tool(w, name, args)
         msgs.append({"role": "assistant", "content": tc(name, args)})
         msgs.append({"role": "tool", "content": json.dumps(res)})
         return res
 
-    if kind == "weather" or kind == "chain_weather":
-        city, day = random.choice(ents["cities"]), random.choice(["today", "tomorrow"])
-        dw = random.choice(DAY_WORDS[day][1 if test else 0])
-        user = random.choice(pool).format(city=city, day=dw)
+    def say(user):
+        if test and random.random() < 0.3:          # some test requests use lower-case brand names
+            for b in w.brands:
+                user = user.replace(b, b.lower())
         msgs.append({"role": "user", "content": user})
-        r = run("get_weather", {"city": city, "day": day})
-        if kind == "weather":
-            ans = random.choice([f"It's {r['condition']} in {city} {day}, at {r['temp_c']}°C.",
-                                 f"{city} {day}: {r['condition']}, {r['temp_c']}°C."])
-            check = {"numbers": [r["temp_c"]], "words": [r["condition"]]}
+
+    brand = random.choice(w.brands)
+    posts = {pid: p for pid, p in w.posts.items() if p["brand"] == brand}
+    by_status = lambda s: [pid for pid, p in posts.items() if p["status"] == s]
+    check = {}
+
+    if kind == "r_scheduled":
+        sched = by_status("scheduled")
+        if random.random() < 0.7:
+            day = int(posts[random.choice(sched)]["time"][8:10])
         else:
-            r2 = run("convert_units", {"value": r["temp_c"], "from_unit": "C", "to_unit": "F"})
-            ans = f"It's {r['condition']} in {city} {day}: {num(r2['result'])}°F ({r['temp_c']}°C)."
-            check = {"numbers": [r2["result"]]}
-    elif kind in ("price", "chain_price"):
-        item = random.choice(ents["items"])
-        if kind == "price":
-            user = random.choice(pool).format(item=item.title() if random.random() < .5 else item)
-            msgs.append({"role": "user", "content": user})
-            r = run("get_price", {"item": item})
-            ans = random.choice([f"The {item.title()} costs ${num(r['price_usd'])}.",
-                                 f"It's ${num(r['price_usd'])}."])
-            check = {"numbers": [r["price_usd"]]}
+            used = {int(posts[p]["time"][8:10]) for p in sched}
+            day = random.choice([d for d in range(2, 21) if d not in used])
+        date = f"2026-12-{day:02d}"
+        say(random.choice(pool).format(brand=brand, date=date_words(day, test=test)))
+        res = run("list_posts", {"brand": brand, "status": "scheduled", "date": date})
+        hits = res["posts"]
+        if hits:
+            parts = [f"the {p['platform'].title()} post \"{p['caption']}\" at {hm(p['time'])}" for p in hits]
+            ans = f"On {MONTHS[12]} {day}, {brand} has " + " and ".join(parts) + "."
+            check = {"alts": [TOPIC_CHECK[posts[p['post_id']]['topic']] for p in hits]
+                     + [time_alts(p["time"]) for p in hits]}
         else:
-            q = random.randint(2, 9)
-            user = random.choice(pool).format(item=item, q=q)
-            msgs.append({"role": "user", "content": user})
-            r = run("get_price", {"item": item})
-            r2 = run("calculator", {"expression": f"{num(r['price_usd'])} * {q}"})
-            ans = f"{q} × ${num(r['price_usd'])} = ${num(r2['result'])} in total."
-            check = {"numbers": [r2["result"]]}
-    elif kind == "calc":
-        a, b, c = random.randint(12, 999), random.randint(3, 99), random.randint(2, 60)
-        expr = random.choice([f"{a} * {b}", f"{a} * {b} + {c}", f"({a} + {b}) * {c}", f"{a} / {c}",
-                              f"{a} - {b} * {c}", f"{b} ^ 3"])
-        user = random.choice(pool).format(expr=expr)
-        msgs.append({"role": "user", "content": user})
-        r = run("calculator", {"expression": expr})
-        ans = random.choice([f"{expr} = {num(r['result'])}.", f"The result is {num(r['result'])}."])
-        check = {"numbers": [r["result"]]}
-    elif kind == "convert":
-        fu, tu = random.choice(PAIRS)
-        v = random.choice([random.randint(1, 250), round(random.uniform(1, 100), 1)])
-        words = UNIT_WORDS_TEST if test else UNIT_WORDS
-        user = random.choice(pool).format(v=num(v), fu=random.choice(words[fu]), tu=random.choice(words[tu]))
-        msgs.append({"role": "user", "content": user})
-        r = run("convert_units", {"value": v, "from_unit": fu, "to_unit": tu})
-        ans = f"{num(v)} {fu} is {num(r['result'])} {tu}."
-        check = {"numbers": [r["result"]]}
-    elif kind == "events":
-        d = random.choice(ents["days"])
-        user = random.choice(pool).format(date=date_text(d, test))
-        msgs.append({"role": "user", "content": user})
-        r = run("get_events", {"date": f"2026-12-{d:02d}"})
-        if r["events"]:
-            ans = f"On {MONTH} {d} you have: " + "; ".join(r["events"]) + "."
-            check = {"words": [e.split(" at ")[0].lower() for e in r["events"]]}
+            ans = f"{brand} has nothing scheduled on {MONTHS[12]} {day}."
+            check = {"any_words": ["nothing", "no posts", "no scheduled", "not have any", "doesn't have any",
+                                   "no post", "none", "isn't", "not scheduled"]}
+    elif kind == "r_stats":
+        pid = random.choice(by_status("published"))
+        metric = random.choice(["likes", "reach", "comments", "shares"])
+        topic = posts[pid]["topic"]
+        say(random.choice(pool).format(brand=brand, topic=topic, metric=metric))
+        run("list_posts", {"brand": brand, "status": "published"})
+        st = run("get_post_stats", {"post_id": pid})
+        ans = (f"The {topic} post reached {st['reach']} people." if metric == "reach"
+               else f"The {topic} post got {st[metric]} {metric}.")
+        check = {"numbers": [st[metric]]}
+    elif kind == "r_best":
+        platform = random.choice(["instagram", "facebook"])
+        say(random.choice(pool).format(brand=brand, platform=platform.title() if random.random() < .7 else platform))
+        r = run("get_best_time", {"brand": brand, "platform": platform})
+        ans = f"The best time for {brand} on {platform.title()} is {r['weekday']} at {r['time']}."
+        check = {"words": [r["weekday"].lower()], "alts": [time_alts("2026-12-01T" + r["time"])]}
+    elif kind == "r_drafts":
+        say(random.choice(pool).format(brand=brand))
+        r = run("list_posts", {"brand": brand, "status": "draft"})
+        n = len(r["posts"])
+        ans = f"{brand} has {n} draft{'s' if n != 1 else ''}: " + "; ".join(f"\"{p['caption']}\"" for p in r["posts"]) + "."
+        check = {"numbers": [n]}
+    elif kind == "r_brands":
+        say(random.choice(pool))
+        r = run("list_brands", {})
+        ans = "You manage " + ", ".join(r["brands"][:-1]) + f" and {r['brands'][-1]}."
+        check = {"words": [b.lower() for b in r["brands"]]}
+    elif kind in ("w_schedule", "w_past"):
+        pid = random.choice(by_status("draft"))
+        topic = posts[pid]["topic"]
+        if kind == "w_schedule":
+            month, day = 12, random.randint(2, 24)
         else:
-            ans = f"You have nothing scheduled on {MONTH} {d}."
-            check = {"any_words": ["nothing", "no events", "free", "no scheduled", "not have any", "don't have any",
-                                   "no plans", "empty"]}
+            month, day = 11, random.randint(5, 30)
+        h, m = random.choice([8, 9, 10, 12, 14, 17, 18, 19, 20]), random.choice([0, 0, 0, 30])
+        t = f"2026-{month:02d}-{day:02d}T{h:02d}:{m:02d}"
+        say(random.choice(pool).format(brand=brand, topic=topic, dt=dt_words(day, h, m, month, test)))
+        run("list_posts", {"brand": brand, "status": "draft"})
+        r = run("schedule_post", {"post_id": pid, "time": t})
+        if kind == "w_schedule":
+            ans = f"Done. {brand}'s {topic} post is scheduled for {nice(t)}."
+        else:
+            ans = (f"I couldn't schedule it: {nice(t)} is in the past (it is now {nice(NOW)}). "
+                   "Please give me a future date.")
+            check = {"any_words": ["past", "already passed", "has passed", "cannot", "can't", "couldn't",
+                                   "could not", "unable", "not possible", "future"]}
+    elif kind == "w_unschedule":
+        pid = random.choice(by_status("scheduled"))
+        topic = posts[pid]["topic"]
+        say(random.choice(pool).format(brand=brand, topic=topic))
+        run("list_posts", {"brand": brand, "status": "scheduled"})
+        run("unschedule_post", {"post_id": pid})
+        ans = f"Done. The {topic} post is no longer scheduled; it is back in {brand}'s drafts."
+    elif kind == "w_caption":
+        pid = random.choice(by_status("draft") + by_status("scheduled"))
+        topic = posts[pid]["topic"]
+        cap = random.choice(CAPTIONS_TEST if test else CAPTIONS_TRAIN)
+        say(random.choice(pool).format(brand=brand, topic=topic, caption=cap))
+        run("list_posts", {"brand": brand})
+        run("update_caption", {"post_id": pid, "caption": cap})
+        ans = f"Updated. The {topic} post now reads: \"{cap}\""
+    elif kind == "w_create":
+        platform = random.choice(["instagram", "facebook"])
+        cap = random.choice(CAPTIONS_TEST if test else CAPTIONS_TRAIN)
+        day, h, m = random.randint(2, 24), random.choice([8, 9, 11, 12, 17, 18, 19, 20]), random.choice([0, 0, 30])
+        t = f"2026-12-{day:02d}T{h:02d}:{m:02d}"
+        say(random.choice(pool).format(brand=brand, platform=platform.title(), caption=cap, dt=dt_words(day, h, m, test=test)))
+        r = run("create_post", {"brand": brand, "platform": platform, "caption": cap})
+        run("schedule_post", {"post_id": r["post_id"], "time": t})
+        ans = f"Created the {platform.title()} post for {brand} and scheduled it for {nice(t)}."
     elif kind == "none":
         if test:
-            user, kws = ents["none_test"].pop()
+            user, alts = NO_TOOL_TEST[seed % len(NO_TOOL_TEST)]
             ans = None
         else:
-            user, ans, kws = random.choice(NO_TOOL_TRAIN)
-        msgs.append({"role": "user", "content": user})
-        check = {"alts": kws}
+            user, ans, alts = random.choice(NO_TOOL_TRAIN)
+        say(user)
+        check = {"alts": alts}
     else:
         raise ValueError(kind)
     if ans is not None:
         msgs.append({"role": "assistant", "content": ans})
-    return {"type": kind, "user": msgs[0]["content"], "messages": msgs, "expected_calls": calls, "check": check}
+    return {"type": kind, "split": split, "world_seed": seed, "user": msgs[1]["content"], "messages": msgs,
+            "expected_calls": calls, "check": check}
 
 
-MIX_TRAIN = {"weather": .15, "price": .12, "calc": .12, "convert": .14, "events": .12,
-             "chain_price": .08, "chain_weather": .07, "none": .20}
-MIX_TEST = {"weather": 12, "price": 10, "calc": 12, "convert": 12, "events": 12,
-            "chain_price": 10, "chain_weather": 8, "none": 24}
+MIX_TRAIN = {"r_scheduled": .10, "r_stats": .12, "r_best": .08, "r_drafts": .07, "r_brands": .03,
+             "w_schedule": .12, "w_unschedule": .08, "w_caption": .09, "w_create": .11, "w_past": .05, "none": .15}
+MIX_TEST = {"r_scheduled": 10, "r_stats": 12, "r_best": 8, "r_drafts": 8, "r_brands": 4,
+            "w_schedule": 12, "w_unschedule": 8, "w_caption": 8, "w_create": 10, "w_past": 4, "none": 16}
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="data")
-    ap.add_argument("--train", type=int, default=1200)
+    ap.add_argument("--train", type=int, default=1500)
     ap.add_argument("--seed", type=int, default=42)
     a = ap.parse_args()
     random.seed(a.seed)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
 
-    items = sorted(CATALOG)
-    random.shuffle(items)
-    cities = CITIES[:]
-    random.shuffle(cities)
-    days = sorted(int(k[-2:]) for k in EVENTS) + [6, 12, 19, 27]  # some dates with no entry at all
-    train_ents = {"cities": cities[:16], "items": items[:14], "days": days}
-    test_ents = {"cities": cities[8:], "items": items[7:], "days": days,  # half of these are unseen in training
-                 "none_test": list(reversed(NO_TOOL_TEST))}
-
-    train = []
+    train, test = [], []
     for kind, frac in MIX_TRAIN.items():
-        train += [build(kind, False, train_ents) for _ in range(round(frac * a.train))]
+        train += [build(kind, "train", random.randrange(10**9)) for _ in range(round(frac * a.train))]
     random.shuffle(train)
-    test = []
     for kind, n in MIX_TEST.items():
-        test += [build(kind, True, test_ents) for _ in range(n)]
-    seen_users = {x["user"] for x in train}
+        test += [build(kind, "test", 10**9 + i if kind != "none" else i) for i in range(n)]
     for i, x in enumerate(train):
         x["id"] = f"train{i:04d}"
     for i, x in enumerate(test):
@@ -286,10 +375,10 @@ def main():
         with open(out / f"{name}.jsonl", "w") as f:
             for r in rows:
                 f.write(json.dumps(r) + "\n")
-    overlap = sum(x["user"] in seen_users for x in test)
+    seen = {x["user"] for x in train}
     counts = lambda rows: {k: sum(r["type"] == k for r in rows) for k in MIX_TEST}
     print(f"train {len(train)} {counts(train)}\ntest {len(test)} {counts(test)}\n"
-          f"test requests identical to a train request: {overlap}")
+          f"test requests identical to a train request: {sum(x['user'] in seen for x in test)}")
 
 
 if __name__ == "__main__":
