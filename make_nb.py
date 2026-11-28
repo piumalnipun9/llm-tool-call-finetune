@@ -22,7 +22,7 @@ correct end state and tasks are graded automatically.
 **Model:** Qwen2.5-0.5B-Instruct (494M). **Data:** 1,500 template conversations for training; 100 test
 requests with brands never seen in training and different wording. **Seed:** 42. fp16.
 
-Everything is in this notebook: section 1 writes the source files. About 45 minutes on a T4. Finished steps are skipped, so it can be resumed.
+Everything is in this notebook: section 1 writes the source files. About 30 minutes on a Colab T4. Finished steps are skipped, so it can be resumed.
 """)
 md("## 0. Setup")
 code("""

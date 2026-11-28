@@ -63,3 +63,6 @@ python evaluate.py --out results/lora --adapter runs/lora_r16/final
 ```
 
 Pinned: transformers 5.22.1, peft 0.21.2, accelerate 1.16.0, fp16.
+
+`agent.ipynb` was run top to bottom on a free Colab T4 (torch 2.14.1): 29 minutes in total. Both baselines matched the
+results above exactly; the retrained LoRA reached 0.83 task success and 0.82 call accuracy (GPU training is not bit-exact).
