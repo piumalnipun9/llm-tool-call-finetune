@@ -1,0 +1,32 @@
+{
+  "n": 100,
+  "n_tool": 76,
+  "n_no_tool": 24,
+  "call_validity": 0.789,
+  "first_call_accuracy": 0.382,
+  "call_accuracy": 0.316,
+  "abstention": 0.625,
+  "task_success": 0.4,
+  "task_success_tool": 0.355,
+  "task_success_no_tool": 0.542,
+  "failure_categories": {
+    "wrong argument": 17,
+    "wrong tool": 14,
+    "no call (answered directly)": 12,
+    "unnecessary call": 9,
+    "stopped early (missing 2nd call)": 5,
+    "unknown tool name": 4,
+    "wrong/empty answer (no tool)": 2,
+    "ignored or misread tool result": 1
+  },
+  "by_type": {
+    "calc": 0.75,
+    "chain_price": 0.0,
+    "chain_weather": 0.0,
+    "convert": 0.5,
+    "events": 0.5,
+    "none": 0.542,
+    "price": 0.3,
+    "weather": 0.25
+  }
+}
