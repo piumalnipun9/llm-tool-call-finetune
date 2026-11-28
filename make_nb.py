@@ -118,7 +118,7 @@ def show(run, n=8):
         print(f"[{x['category']}] {x['user']}")
         for t, in zip(x['turns']): print('   ->', t['text'][:170].replace(chr(10), ' '))
         print('   gold:', [(c['name'], c['arguments']) for c in x['expected_calls']] or 'no tool', '\\n')
-show('baseline'); print('=' * 90); show('lora', n=20)
+show('baseline', n=20); print('=' * 90); show('lora', n=20)
 """)
 
 nb = {"cells": cells, "metadata": {"accelerator": "GPU", "kernelspec": {"display_name": "Python 3", "name": "python3"},
