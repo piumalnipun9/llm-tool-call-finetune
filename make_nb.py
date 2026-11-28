@@ -22,7 +22,7 @@ correct end state and tasks are graded automatically.
 **Model:** Qwen2.5-0.5B-Instruct (494M). **Data:** 1,500 template conversations for training; 100 test
 requests with brands never seen in training and different wording. **Seed:** 42. fp16.
 
-Everything is in this notebook: section 1 writes the source files. About 45 minutes on a T4.
+Everything is in this notebook: section 1 writes the source files. About 45 minutes on a T4. Finished steps are skipped, so it can be resumed.
 """)
 md("## 0. Setup")
 code("""
@@ -30,8 +30,13 @@ import os, sys
 IN_COLAB = 'google.colab' in sys.modules
 ROOT = '/content/tool-agent' if IN_COLAB else os.getcwd()
 os.makedirs(ROOT, exist_ok=True); os.chdir(ROOT); sys.path.insert(0, ROOT)
-!pip install -q transformers==5.22.1 peft==0.21.2 accelerate==1.16.0
-!pip uninstall -y -q torchao   # an old torchao (Colab) breaks recent peft
+import importlib.metadata as md
+def _v(p):
+    try: return md.version(p)
+    except md.PackageNotFoundError: return None
+if (_v('transformers'), _v('peft'), _v('accelerate')) != ('5.22.1', '0.21.2', '1.16.0'):   # pinned versions
+    !pip install -q transformers==5.22.1 peft==0.21.2 accelerate==1.16.0 pandas matplotlib
+    !pip uninstall -y -q torchao   # an old torchao (Colab) breaks recent peft
 import torch, transformers, peft
 print('torch', torch.__version__, '| transformers', transformers.__version__, '| peft', peft.__version__)
 """)
@@ -61,15 +66,21 @@ Chat template + tool schemas + a one-line app system message (the same message t
 A second run adds written rules (how to find post ids, time format, when not to call tools).
 """)
 code("""
-!python evaluate.py --out results/baseline
-!python evaluate.py --out results/baseline_prompt --better-prompt
+# finished runs are skipped (delete results/ to rerun)
+if not os.path.exists('results/baseline/metrics.json'):
+    !python evaluate.py --out results/baseline
+if not os.path.exists('results/baseline_prompt/metrics.json'):
+    !python evaluate.py --out results/baseline_prompt --better-prompt
 """)
 md("## 5. LoRA finetuning (loss on assistant turns only)")
 code("""
-!python train.py --out runs/lora_r16 --rank 16 --alpha 32 --lr 2e-4 --epochs 2 --bs 4 --grad-accum 4
-# on a shared or small GPU: --bs 1 --grad-accum 16 --grad-ckpt (same effective batch)
-!python evaluate.py --out results/lora --adapter runs/lora_r16/final
-!python evaluate.py --out results/lora_prompt --adapter runs/lora_r16/final --better-prompt
+# effective batch 16; the reported run used batch 1 x 16 accumulation with gradient checkpointing (16 GB GPU)
+if not os.path.exists('runs/lora_r16/run_config.json'):
+    !python train.py --out runs/lora_r16 --rank 16 --alpha 32 --lr 2e-4 --epochs 2 --bs 1 --grad-accum 16 --grad-ckpt
+if not os.path.exists('results/lora/metrics.json'):
+    !python evaluate.py --out results/lora --adapter runs/lora_r16/final
+if not os.path.exists('results/lora_prompt/metrics.json'):
+    !python evaluate.py --out results/lora_prompt --adapter runs/lora_r16/final --better-prompt
 """)
 md("## 6. Results")
 code("""
