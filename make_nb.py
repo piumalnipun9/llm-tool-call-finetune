@@ -37,7 +37,9 @@ def _v(p):
 if (_v('transformers'), _v('peft'), _v('accelerate')) != ('5.22.1', '0.21.2', '1.16.0'):   # pinned versions
     !pip install -q transformers==5.22.1 peft==0.21.2 accelerate==1.16.0 pandas matplotlib
     !pip uninstall -y -q torchao   # an old torchao (Colab) breaks recent peft
+import warnings; warnings.filterwarnings('ignore', message='IProgress not found')
 import torch, transformers, peft
+transformers.logging.set_verbosity_error(); transformers.logging.disable_progress_bar()
 print('torch', torch.__version__, '| transformers', transformers.__version__, '| peft', peft.__version__)
 """)
 md("## 1. Source code")
